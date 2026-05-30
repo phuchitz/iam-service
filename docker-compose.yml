@@ -1,0 +1,122 @@
+# =============================================================================
+# Docker Compose — Local Development Stack
+#
+# Services:
+#   postgres  → PostgreSQL 16 with persistent volume
+#   pgadmin   → Web-based DB admin UI (dev only)
+#   iam       → The IAM service itself (build from source)
+#
+# Usage:
+#   docker compose up -d postgres pgadmin   # Start deps only (for IDE run)
+#   docker compose up -d                    # Start full stack
+#   docker compose logs -f iam              # Tail service logs
+#   docker compose down -v                  # Tear down + delete volumes
+# =============================================================================
+
+version: "3.9"
+
+networks:
+  iam-network:
+    driver: bridge
+
+volumes:
+  postgres-data:
+    driver: local
+  pgadmin-data:
+    driver: local
+
+services:
+
+  # ── PostgreSQL 16 ────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: iam-postgres
+    restart: unless-stopped
+    networks:
+      - iam-network
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: iam_db
+      POSTGRES_USER: iam_user
+      POSTGRES_PASSWORD: iam_secret
+      # Timezone aligned with application config
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Init scripts run in alphabetical order on first container start
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iam_user -d iam_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ── pgAdmin 4 (dev-only) ─────────────────────────────────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: iam-pgadmin
+    restart: unless-stopped
+    networks:
+      - iam-network
+    ports:
+      - "5050:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@enterprise.local
+      PGADMIN_DEFAULT_PASSWORD: admin123
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles:
+      # Only starts when explicitly requested: docker compose --profile tools up
+      - tools
+
+  # ── IAM Service ──────────────────────────────────────────────────────────────
+  iam:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: iam-service
+    restart: unless-stopped
+    networks:
+      - iam-network
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: default
+      DB_URL: jdbc:postgresql://postgres:5432/iam_db
+      DB_USERNAME: iam_user
+      DB_PASSWORD: iam_secret
+      # IMPORTANT: Override this with a real 512-bit secret in production!
+      JWT_SECRET: ${JWT_SECRET:-404E635266556A586E3272357538782F413F4428472B4B6250645367566B5970}
+      JWT_ACCESS_EXPIRATION: 900000
+      JWT_REFRESH_EXPIRATION: 604800000
+      SERVER_PORT: 8080
+      JPA_DDL_AUTO: update
+      JPA_SHOW_SQL: "false"
+      LOG_LEVEL_APP: INFO
+      TZ: UTC
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/api/actuator/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    # Resource limits — appropriate for a containerised microservice
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M

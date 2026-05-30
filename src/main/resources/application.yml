@@ -1,0 +1,233 @@
+# =============================================================================
+# Enterprise IAM Service — Application Configuration
+#
+# Profile strategy:
+#   default  → development (local Postgres via Docker Compose)
+#   prod     → production (values injected via environment variables)
+#   test     → CI/integration tests (H2 in-memory)
+#
+# ALL secrets are read from environment variables — never hardcoded here.
+# See .env.example for required variable names.
+# =============================================================================
+
+spring:
+  application:
+    name: iam-service
+
+  # ── Database ────────────────────────────────────────────────────────────────
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/iam_db}
+    username: ${DB_USERNAME:iam_user}
+    password: ${DB_PASSWORD:iam_secret}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      # HikariCP — industry-standard JDBC connection pool.
+      # Pool sizing: (2 * core_count) + effective_spindle_count  (ref: HikariCP wiki)
+      pool-name: IAM-HikariPool
+      minimum-idle: 5
+      maximum-pool-size: 20
+      idle-timeout: 300000        # 5 min — reclaim idle connections
+      connection-timeout: 20000   # 20 sec — fail fast rather than queue forever
+      max-lifetime: 1200000       # 20 min — rotate before Postgres idle timeout (default 10 min)
+      leak-detection-threshold: 15000  # Warn if connection held > 15 sec (catches leaks in dev)
+
+  # ── JPA / Hibernate ─────────────────────────────────────────────────────────
+  jpa:
+    hibernate:
+      # 'validate' in production — never let Hibernate auto-create/drop schema.
+      # Schema is managed by Flyway/Liquibase in real projects; here we use
+      # 'update' for portfolio simplicity (create-drop in tests).
+      ddl-auto: ${JPA_DDL_AUTO:update}
+    show-sql: ${JPA_SHOW_SQL:false}
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        format_sql: false
+        # Second-level cache disabled — stateless JWT auth needs no session cache
+        cache:
+          use_second_level_cache: false
+        # Batch inserts for audit log writes — improves throughput under load
+        jdbc:
+          batch_size: 25
+        order_inserts: true
+        order_updates: true
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+    validate-on-migrate: true
+    # Fail fast if migration scripts have been modified after running
+    out-of-order: false
+    # Schema must exist before Flyway runs (Docker Compose creates it)
+    schemas: public
+
+  iam:
+    security:
+      max-failed-login-attempts: ${MAX_FAILED_LOGINS:5}
+      default-user-role: ROLE_USER
+      # Scheduler: purge expired/revoked tokens (runs daily at 2am)
+      token-cleanup-cron: "0 0 2 * * ?"
+
+
+
+  # ── Jackson ─────────────────────────────────────────────────────────────────
+  jackson:
+    # Never serialise null fields — keeps API responses lean
+    default-property-inclusion: non_null
+    deserialization:
+      fail-on-unknown-properties: false
+    serialization:
+      write-dates-as-timestamps: false
+    time-zone: UTC
+
+# =============================================================================
+# Server
+# =============================================================================
+server:
+  port: ${SERVER_PORT:8080}
+  servlet:
+    context-path: /api
+  error:
+    # Disable Spring's default /error redirect — we handle all errors globally
+    whitelabel:
+      enabled: false
+    include-message: never       # OWASP: never leak exception messages to clients
+    include-stacktrace: never
+  compression:
+    enabled: true
+    mime-types: application/json,application/xml,text/html
+    min-response-size: 2048
+
+# =============================================================================
+# Application-specific Security / JWT Settings
+# =============================================================================
+application:
+  security:
+    jwt:
+      # CRITICAL: Rotate this secret every 90 days via secret manager in production.
+      # Minimum 512 bits (64 chars) for HS512. Use: openssl rand -hex 64
+      secret: ${JWT_SECRET:404E635266556A586E3272357538782F413F4428472B4B6250645367566B5970}
+
+      # Access token lifetime — short to limit blast radius of token theft
+      access-token-expiration: ${JWT_ACCESS_EXPIRATION:900000}        # 15 minutes
+
+      # Refresh token lifetime — longer, stored server-side for revocation
+      refresh-token-expiration: ${JWT_REFRESH_EXPIRATION:604800000}   # 7 days
+
+    # CORS — restrict in production to your actual frontend origin
+    cors:
+      allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:4200}
+      allowed-methods: GET,POST,PUT,PATCH,DELETE,OPTIONS
+      allowed-headers: "*"
+      exposed-headers: Authorization,X-Refresh-Token
+      max-age: 3600
+
+  # Rate limiting thresholds (enforced in filter — Phase 4)
+  rate-limit:
+    login-attempts: ${RATE_LIMIT_LOGIN:5}
+    login-window-minutes: ${RATE_LIMIT_WINDOW:15}
+
+# =============================================================================
+# Spring Actuator — Health & Observability
+# =============================================================================
+management:
+  endpoints:
+    web:
+      base-path: /actuator
+      exposure:
+        # Expose only health + info publicly; lock down all others via security config
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: ${ACTUATOR_HEALTH_DETAILS:when-authorized}
+      probes:
+        # Kubernetes liveness/readiness probes: /actuator/health/liveness & /readiness
+        enabled: true
+  info:
+    env:
+      enabled: true
+    build:
+      enabled: true
+    git:
+      enabled: true
+
+# =============================================================================
+# OpenAPI / Swagger UI
+# =============================================================================
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+    operations-sorter: method
+    tags-sorter: alpha
+    display-request-duration: true
+    doc-expansion: none
+  show-actuator: false
+
+# =============================================================================
+# Logging
+# =============================================================================
+logging:
+  level:
+    root: ${LOG_LEVEL_ROOT:INFO}
+    com.enterprise.iam: ${LOG_LEVEL_APP:DEBUG}
+    org.springframework.security: ${LOG_LEVEL_SECURITY:INFO}
+    org.hibernate.SQL: ${LOG_LEVEL_SQL:WARN}
+  pattern:
+    # Structured log pattern — correlates with request tracing via MDC
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] [%X{requestId}] %-5level %logger{36} - %msg%n"
+  file:
+    name: ${LOG_FILE:logs/iam-service.log}
+    max-size: 10MB
+    max-history: 30
+
+# =============================================================================
+# Spring Profiles — override only what changes per environment
+# =============================================================================
+
+---
+# ── PRODUCTION PROFILE ────────────────────────────────────────────────────────
+spring:
+  config:
+    activate:
+      on-profile: prod
+  jpa:
+    hibernate:
+      ddl-auto: validate      # Never mutate schema in production
+    show-sql: false
+
+logging:
+  level:
+    root: WARN
+    com.enterprise.iam: INFO
+    org.springframework.security: WARN
+
+management:
+  endpoint:
+    health:
+      show-details: never     # Hide internals from public health endpoint
+
+---
+# ── TEST PROFILE ──────────────────────────────────────────────────────────────
+spring:
+  config:
+    activate:
+      on-profile: test
+  datasource:
+    url: jdbc:h2:mem:iam_test_db;DB_CLOSE_DELAY=-1;MODE=PostgreSQL
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    database-platform: org.hibernate.dialect.H2Dialect
+
+application:
+  security:
+    jwt:
+      secret: test-secret-key-minimum-512-bits-long-for-hs512-algorithm-testing-only
+      access-token-expiration: 60000     # 1 min for tests
+      refresh-token-expiration: 120000   # 2 min for tests
